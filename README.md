@@ -16,7 +16,7 @@ Git [main]  M:2  D:0  S:1  U:3   A:0  B:1  V:0  C:0
 [Opus 4.7]  Context ████░░░░░░ 45%
 Dir:   /your/project
 DeepSeek: today ¥0.0120  |  tok:1.5k (in:800 hit:200 out:500)  |  hit_rate:20.0%
-Current: in:86.3k  out:59k  ↑cache:0  ✎cache:125.7k  |  Cost: $0.383  |  1h24m  +120/-45
+Current: in:86.3k  out:59k  ↑cache:0  ✎cache:125.7k  |  total:3.45M  |  Cost: $0.383  |  1h24m  +120/-45
 Project: in:302k  out:81k  ↑cache:0  ✎cache:16.8M
 Today:   in:375k  out:115k  ↑cache:0  ✎cache:35M
 Total:   in:98M  out:2M  ↑cache:104.8M  ✎cache:307.8M
@@ -37,7 +37,8 @@ Session: a5363bfe-1234-5678-abcd-ef0123456789
 | **Dir**                     | Current working directory                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | **Quota**                   | Claude Max subscription quota — 5-hour window and 7-day window usage % (Anthropic models only)                                                                                                                                                                                                                                                                                                                                                                      |
 | **DeepSeek**                | Today's API cost (CNY), token usage (input cache miss/hit, output, total), cache hit rate % (deepseek models only)                                                                                                                                                                                                                                                                                                                                                  |
-| **Current**                 | Session cumulative tokens (in/out), cache read/write, equivalent API cost, session duration, lines added/removed                                                                                                                                                                                                                                                                                                                                                    |
+| **StepFun**                 | Two lines for step* models: today's tokens (in/out/cached + cached share) and call count, then `plan:` credit allowance (% left, absolute amounts, reset date)                                                                                                                                                                                                                                                                                                   |
+| **Current**                 | Session cumulative tokens (in/out), cache read/write, `total:` = grand total of all tokens this session processed (in+out+cache read+write, summed from the session transcript), equivalent API cost; duration/changes wrap onto a second aligned line                                                                                                                                                                                                                                                                                                                                                    |
 | **Project**                 | All-time token usage for the current project directory                                                                                                                                                                                                                                                                                                                                                                                                              |
 | **Today**                   | Token usage across all projects today (CST timezone)                                                                                                                                                                                                                                                                                                                                                                                                                |
 | **Total**                   | All-time token usage across all projects and all time                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -59,6 +60,7 @@ V = diVerged               C = Conflicts
 ```
 in      = input tokens          out     = output tokens
 ↑cache  = cache read            ✎cache  = cache write (creation)
+total   = session grand total   (in + out + both cache kinds, this session only)
 ```
 
 > **Note on Cost:** The `Cost` value is Claude Code's internal estimate based on Anthropic's published API rates. If you use a Claude Max subscription (flat-rate), this reflects equivalent API cost, not actual billing.
@@ -167,6 +169,26 @@ deepseek login
 The CLI stores the token at `~/.config/deepseek-cli/config.toml`. No environment variable needed.
 
 The statusline calls `deepseek status --json` with a 2-second timeout. If the CLI is unavailable or the model is not a DeepSeek model, it silently falls back to the standard Quota line.
+
+## StepFun Integration
+
+When using Step models (e.g. `step-3.5-flash`), the statusline automatically detects the model and replaces the Quota line with real-time StepFun account status across two lines:
+
+```
+StepFun: today in:82.4k  out:3.1k  cache:71.2k (86.4%)  |  312 calls
+plan:    73.2% left  (14.6M/20M)  |  resets 12-31
+```
+
+**Optional dependency**: [stepfun-cli](https://github.com/Zephyruston/stepfun-cli)
+
+```bash
+cargo install stepfun-cli
+
+# Authenticate
+stepfun login
+```
+
+The statusline calls `stepfun credit --json` and `stepfun usage --json --start <today> --end <today>` (CST calendar day, 5-second timeout each, run in parallel on bash). If the CLI is missing it shows `(stepfun CLI not found)`; if not authenticated, `(run 'stepfun login')`. The `total:` field on the Current line is independent of this integration — it is summed from the session transcript and works for every model.
 
 ### Fields displayed
 

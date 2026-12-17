@@ -9,8 +9,9 @@ try {
     $d = @{}
 }
 
-# Helper: format token count as k/M
+# Helper: format token count as k/M/B
 function Format-Tok([long]$n) {
+    if ($n -ge 1000000000) { return "$([math]::Round($n/1000000000,2))B" }
     if ($n -ge 1000000) { return "$([math]::Round($n/1000000,1))M" }
     if ($n -ge 1000)    { return "$([math]::Round($n/1000,1))k" }
     return "$n"
@@ -75,6 +76,28 @@ try {
     }
 } catch {}
 
+# --- StepFun status (only for step* models) ---
+# credit = plan/subscription allowance left; usage = today's per-model token
+# totals (input / output / cached) and call count, on the CST calendar day.
+# The CLI retries internally, so one attempt per call is enough.
+$isStep = $false
+$sfCredit = '{}'; $sfUsage = '{}'; $sfMissing = $false
+try {
+    $sfModel = if ($d.model -and $d.model.display_name) { $d.model.display_name } else { '' }
+    if ($sfModel -match 'step') {
+        $isStep = $true
+        if (-not (Get-Command stepfun -ErrorAction SilentlyContinue)) {
+            $sfMissing = $true
+        } else {
+            $o = stepfun credit --json 2>$null
+            if ($LASTEXITCODE -eq 0 -and $o) { $sfCredit = ($o -join "`n") }
+            $sfToday = [System.DateTime]::UtcNow.AddHours(8).ToString('yyyy-MM-dd')
+            $o = stepfun usage --json --start $sfToday --end $sfToday 2>$null
+            if ($LASTEXITCODE -eq 0 -and $o) { $sfUsage = ($o -join "`n") }
+        }
+    }
+} catch {}
+
 # --- Date / Time ---
 $utcNow   = [System.DateTime]::UtcNow
 $cstNow   = $utcNow.AddHours(8)
@@ -134,7 +157,7 @@ $dirLine = "${dim}Dir:$reset   $yellow$cwd$reset"
 # Fields: context_window.total_input_tokens / total_output_tokens (session cumulative)
 #         context_window.current_usage.* (current turn)
 #         cost.total_cost_usd (session cumulative cost)
-$sesIn    = 0; $sesOut = 0; $sesCR = 0; $sesCW = 0; $sesCost = 0.0
+$sesIn    = 0; $sesOut = 0; $sesCR = 0; $sesCW = 0; $sesCost = 0.0; $sessTok = 0
 try {
     if ($d.context_window) {
         $sesIn  = if ($d.context_window.total_input_tokens)  { [long]$d.context_window.total_input_tokens }  else { 0 }
@@ -148,6 +171,25 @@ try {
     $sesDurMs = if ($d.cost -and $d.cost.total_duration_ms) { [long]$d.cost.total_duration_ms } else { 0 }
     $sesAdded   = if ($d.cost -and $d.cost.total_lines_added)   { [long]$d.cost.total_lines_added }   else { 0 }
     $sesRemoved = if ($d.cost -and $d.cost.total_lines_removed) { [long]$d.cost.total_lines_removed } else { 0 }
+
+    # Session grand total: every token this session's transcript has recorded
+    # (input + output + cache read + cache creation, summed over assistant turns).
+    $tp = if ($d.transcript_path) { [string]$d.transcript_path } else { '' }
+    if ($tp -and (Test-Path $tp)) {
+        Get-Content $tp | ForEach-Object {
+            if ($_ -match 'input_tokens') {
+                try {
+                    $obj = ConvertFrom-Json $_
+                    if ($obj.type -eq 'assistant' -and $obj.message -and $obj.message.usage) {
+                        $sessTok += [long]$obj.message.usage.input_tokens +
+                                    [long]$obj.message.usage.output_tokens +
+                                    [long]$obj.message.usage.cache_read_input_tokens +
+                                    [long]$obj.message.usage.cache_creation_input_tokens
+                    }
+                } catch {}
+            }
+        }
+    }
 } catch {}
 $sesDurStr = ''
 if ($sesDurMs -gt 0) {
@@ -155,11 +197,7 @@ if ($sesDurMs -gt 0) {
     if ($ts.TotalHours -ge 1) { $sesDurStr = "$([int]$ts.TotalHours)h$($ts.Minutes)m" }
     else { $sesDurStr = "$($ts.Minutes)m$($ts.Seconds)s" }
 }
-$tokenLine = "Current: in:$(Format-Tok $sesIn)  out:$(Format-Tok $sesOut)  " +
-             [char]0x2191 + "cache:$(Format-Tok $sesCR)  " +
-             [char]0x270E + "cache:$(Format-Tok $sesCW)  |  Cost: `$$([math]::Round($sesCost,3))" +
-             $(if ($sesDurStr) { "  |  $sesDurStr" } else { "" }) +
-             $(if ($sesAdded -gt 0 -or $sesRemoved -gt 0) { "  +$sesAdded/-$sesRemoved" } else { "" })
+# $tokenLine is assembled in the lines section below.
 
 # --- Rate limits / Quota ---
 $quota5h = '?'; $quota7d = '?'
@@ -194,6 +232,63 @@ if ($isDeepseek -and $dsJson -ne '{}') {
             "out:$cyan$(Format-Tok $dsOut)$reset)  |  " +
             "hit_rate:$magenta$([math]::Round($dsRate*100,1))%$reset"
     } catch {}
+}
+
+# --- StepFun status ---
+$stepfunLine  = ''
+$stepfunLine2 = ''
+if ($isStep) {
+    $sfCr = $null; $sfUs = $null
+    try   { $sfCr = ConvertFrom-Json $sfCredit } catch {}
+    try   { $sfUs = ConvertFrom-Json $sfUsage  } catch {}
+    if ($null -ne $sfCr -and ($sfCr.PSObject.Properties.Name -contains 'buckets')) {
+        $sfB     = @($sfCr.buckets)
+        $sfB0    = if ($sfB.Count -gt 0) { $sfB[0] } else { $null }
+        $sfLeft  = if ($sfB0 -and $null -ne $sfB0.left)  { [double]$sfB0.left }  else { 0.0 }
+        $sfTotal = if ($sfB0 -and $null -ne $sfB0.total) { [double]$sfB0.total } else { 0.0 }
+        $sfRate  = if ($null -ne $sfCr.subscription_left_rate) { [double]$sfCr.subscription_left_rate * 100 } else { 0.0 }
+        # Today's tokens, summed over every model row.
+        $sfIn = 0; $sfOut = 0; $sfCached = 0; $sfCalls = 0
+        if ($sfUs -and $sfUs.rows) {
+            foreach ($r in @($sfUs.rows)) {
+                $sfIn     += [long]$r.input_tokens
+                $sfOut    += [long]$r.output_tokens
+                $sfCached += [long]$r.cached_tokens
+                $sfCalls  += [long]$r.calls
+            }
+        }
+        # Cached share of the reported input tokens. Whether `in_amount` already
+        # includes `cache_amount` is unconfirmed upstream (see stepfun-cli's
+        # docs/protocol.md), so this is the ratio of the two reported numbers —
+        # a value above 100% would mean the platform excludes the cached ones.
+        $sfHit = if ($sfIn) { " ($magenta$([math]::Round($sfCached / $sfIn * 100, 1))%$reset)" } else { '' }
+        $sfHead = @()
+        if ($sfIn -or $sfOut -or $sfCached) {
+            $sfHead += "today in:$cyan$(Format-Tok $sfIn)$reset  out:$cyan$(Format-Tok $sfOut)$reset  cache:$cyan$(Format-Tok $sfCached)$reset$sfHit"
+            $sfHead += "$sfCalls calls"
+        } elseif ($sfCalls) {
+            # Deep-search rows report no token counts at all, so a day made of
+            # nothing but those would otherwise print three zeroes.
+            $sfHead += "today $sfCalls calls"
+        } else {
+            $sfHead += "today -"
+        }
+        if ($sfRate -ge 60) { $sfColor = $green } elseif ($sfRate -ge 25) { $sfColor = $yellow } else { $sfColor = $red }
+        $sfLeftStr = if ($sfTotal) { " ($cyan$(Format-Tok $sfLeft)$reset/$(Format-Tok $sfTotal))" } else { '' }
+        $sfTail = @("$sfColor$([math]::Round($sfRate, 1))% left$reset$sfLeftStr")
+        if ($null -ne $sfCr.reset_at) {
+            $sfRt = [System.DateTimeOffset]::FromUnixTimeSeconds([long]$sfCr.reset_at).ToOffset([System.TimeSpan]::FromHours(8))
+            $sfTail += "resets $($sfRt.ToString('MM-dd'))"
+        }
+        # Claude Code truncates a statusline line where it should wrap it (pi
+        # wraps), so the section is split over two lines: today's tokens above,
+        # the plan's credit allowance below.
+        $stepfunLine  = "StepFun: " + ($sfHead -join '  |  ')
+        $stepfunLine2 = "plan:    " + ($sfTail -join '  |  ')
+    } else {
+        $sfHint = if ($sfMissing) { '(stepfun CLI not found)' } else { "(run 'stepfun login')" }
+        $stepfunLine = "StepFun: -  ${dim}$sfHint$reset"
+    }
 }
 
 # --- Project / Today / Total tokens (with file-mtime cache) ---
@@ -341,6 +436,19 @@ try {
 
 } catch {}
 
+# `total:` = this session's cumulative tokens (in+out+cache R+W, from the
+# session transcript), not the all-time figure on the Total: line.
+$tokenLine = "Current: in:$(Format-Tok $sesIn)  out:$(Format-Tok $sesOut)  " +
+             [char]0x2191 + "cache:$(Format-Tok $sesCR)  " +
+             [char]0x270E + "cache:$(Format-Tok $sesCW)  |  " +
+             "total:$(Format-Tok $sessTok)  |  Cost: `$$([math]::Round($sesCost,3))"
+# Claude Code truncates a statusline line where it should wrap it, so the
+# session's optional extras go on a second line, aligned under `Current:`.
+$tokenLine2 = ''
+$sesExtras = @()
+if ($sesDurStr) { $sesExtras += "Duration: $sesDurStr" }
+if ($sesAdded -gt 0 -or $sesRemoved -gt 0) { $sesExtras += "Changes: +$sesAdded/-$sesRemoved" }
+if ($sesExtras.Count -gt 0) { $tokenLine2 = '         ' + ($sesExtras -join '  |  ') }
 $projLine  = "Project: in:$(Format-Tok $projIn)  out:$(Format-Tok $projOut)  " +
              [char]0x2191 + "cache:$(Format-Tok $projCR)  " + [char]0x270E + "cache:$(Format-Tok $projCW)"
 $todayLine = "Today:   in:$(Format-Tok $todayIn)  out:$(Format-Tok $todayOut)  " +
@@ -411,13 +519,17 @@ if ($mottoLine) { Write-Output $mottoLine }
 Write-Output $gitLine
 Write-Output $modelLine
 Write-Output $dirLine
-# Line 4: DeepSeek (for deepseek models) or Quota (for Anthropic models)
-if ($isDeepseek) {
+# Lines 4-5: StepFun (for step* models, two lines), else DeepSeek or Quota (one line)
+if ($isStep -and $stepfunLine) {
+    Write-Output $stepfunLine
+    if ($stepfunLine2) { Write-Output $stepfunLine2 }
+} elseif ($isDeepseek) {
     Write-Output $deepseekLine
 } else {
     Write-Output $quotaLine
 }
 Write-Output $tokenLine
+if ($tokenLine2) { Write-Output $tokenLine2 }
 Write-Output $projLine
 Write-Output $todayLine
 Write-Output $totalLine

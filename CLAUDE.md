@@ -105,3 +105,22 @@ deepseek login
 ```
 
 When installing, mention that deepseek-cli is optional — only needed if using DeepSeek models. The statusline works fine without it (falls back to Quota line for Anthropic models).
+
+---
+
+## StepFun Integration
+
+The statusline automatically detects step* models and shows real-time StepFun account status on two lines (today's tokens & calls, then plan credit allowance with reset date) instead of Anthropic quota.
+
+**Optional dependency**: [stepfun-cli](https://github.com/Zephyruston/stepfun-cli)
+
+```bash
+cargo install stepfun-cli
+
+# Authenticate
+stepfun login
+```
+
+When installing, mention that stepfun-cli is optional — only needed if using Step models. Without it the line degrades to a hint (`stepfun CLI not found` / `run 'stepfun login'`) and falls back to Quota for other models.
+
+Note: the `~/.claude/statusline.sh` installed copy historically received feature commits (StepFun, k/M/B formatting, second-line wrapping) directly on disk. If patching it by hand, sync the change back into this repo's `statusline.sh` — and mirror platform-visible behavior in `statusline.ps1` — to keep all three in step.
